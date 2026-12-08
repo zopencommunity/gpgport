@@ -51,6 +51,35 @@ zopen_install()
   make "$@"
   # Ensure the target directory exists
   mkdir -p "$ZOPEN_INSTALL_DIR/etc/gnupg"
+
+  # -----------------------------------------------------------------
+  # RACF keyring integration (optional):
+  #   - racf-ring-dump  : IRRSDL64 (R_Datalib) keyring extractor, built
+  #                       with IBM XL C because xlclang generates the
+  #                       correct OS-linkage reference to IRRSDL64
+  #                       (zopen clang's XPLINK-marked references are
+  #                       rejected by the binder - see
+  #                       RACF-INTEGRATION.md).
+  #   - gpg-keyring-sync: shell wrapper that imports ring certs into
+  #                       gpgsm's keybox.
+  # Enabled by default; set GPG_RACF_INTEGRATION=0 to disable.
+  # -----------------------------------------------------------------
+  if [ "${GPG_RACF_INTEGRATION:-1}" = 1 ] && command -v xlclang >/dev/null 2>&1; then
+    srcdir="$(ls -d ${PWD}/gnupg-* 2>/dev/null | tail -1)"
+    if [ -f "${srcdir}/tools/racf-ring-dump.c" ]; then
+      printHeader "Building RACF keyring integration tools"
+      mkdir -p "${ZOPEN_INSTALL_DIR}/bin"
+      xlclang -Wc,lp64 -Wc,ASCII "${srcdir}/tools/racf-ring-dump.c" \
+              -o "${ZOPEN_INSTALL_DIR}/bin/racf-ring-dump" || \
+        printError "failed to build racf-ring-dump (skipping RACF integration)"
+      if [ -x "${ZOPEN_INSTALL_DIR}/bin/racf-ring-dump" ]; then
+        sed -e 's|^#!.*|#!/bin/sh|' \
+            "${srcdir}/tools/gpg-keyring-sync" \
+            > "${ZOPEN_INSTALL_DIR}/bin/gpg-keyring-sync"
+        chmod 755 "${ZOPEN_INSTALL_DIR}/bin/gpg-keyring-sync"
+      fi
+    fi
+  fi
   
  # Create dirmngr.conf with desired content
  cat > "$ZOPEN_INSTALL_DIR/etc/gnupg/dirmngr.conf" <<EOF 
@@ -76,4 +105,15 @@ zopen_append_to_zoslib_env() {
 ASCII_TERMINFO|set|PROJECT_ROOT/../../ncurses/ncurses/share/terminfo/
 _ENCODE_FILE_NEW|unset|
 EOF
+}
+
+zopen_install_caveats()
+{
+  cat <<ZZ
+The RACF keyring integration tools are installed:
+  racf-ring-dump    - extract certificates from a RACF keyring via IRRSDL64
+  gpg-keyring-sync  - import RACF keyring certificates into gpgsm
+Requires READ authority on the DIGTRING profile <owner>.<ringname>
+(or RACF SPECIAL). See RACF-INTEGRATION.md in the gpgport repo.
+ZZ
 }
