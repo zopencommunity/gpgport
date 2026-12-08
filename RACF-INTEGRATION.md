@@ -99,24 +99,37 @@ IEW2469E 9907 THE ATTRIBUTES OF A REFERENCE TO IRRSMO64/IRRSDL64 FROM
           SYMBOL. REASON 2
 ```
 
-Investigation results:
+Investigation results (verified on this system):
 
-- The failure reproduces with a **minimal** program containing only
-  `#pragma linkage(IRRSMO64, OS_NOSTACK)` + a call, compiled with the zopen
-  clang (oelcpp clang-21) — for *every* pragma variant
-  (OS / OS_NOSTACK / OS_UPSTACK / OS_DOWNSTACK).
-- The same program compiles **and links** with IBM XL C (`xlclang -Wc,lp64`
+- The failure reproduces with a **minimal** program containing only a
+  `#pragma linkage(IRRSMO64, OS...)` declaration + one call, compiled with
+  the zopen clang (oelcpp clang-21) — for every pragma variant
+  (OS / OS_NOSTACK / OS_UPSTACK / OS_DOWNSTACK), and also with the
+  zoslib-style *typedef + pragma* pattern used by `csrsic.h`.
+- By driving the binder manually with controlled SYSLIB, the mismatching
+  stub was located: it is the **`IRRSMO64` member of `SYS1.CSSLIB`**
+  (`CEE.SCEEBND2` does not contain it; without CSSLIB the symbol is simply
+  unresolved).
+- `AMBLIST LISTOBJ` ESD comparison of the *external reference* records in
+  otherwise identical objects compiled by both compilers shows a
+  **binder-flag difference**: the clang object's ER record carries an extra
+  attribute bit that the xlclang object does not, and the CSSLIB stub
+  rejects it. (Initially suspected to be XPLINK marking — **ruled out**:
+  `xlclang -Wc,xplink` still links fine, and the differing bits are not
+  the XPLINK bit.)
+- The same source compiles **and links** with IBM XL C (`xlclang -Wc,lp64`
   + `#pragma linkage(..., OS)`).
-- Root cause: the zopen clang marks the external reference with XPLINK
-  attributes that do not match the OS-linkage RACF stubs that the binder
-  resolves from `CEE.SCEEBND2`/`SYS1.CSSLIB`. (`xlclang` v2.4 additionally
-  does not even recognize `OS_NOSTACK`.)
+- Known related problem upstream: SEAR issue #58 ("IRRSMO00 fails on some
+  systems", 0C4 abend inside the IRRSMO64 call for clang-built binaries).
+  Upstream SEAR builds with IBM OpenXL (`ibm-clang64`) — see
+  `cmake/ibm-clang.cmake` in the SEAR/racshell repos; the zopen `searport`
+  patch is what switched the build to the zopen clang.
 - Workarounds that were tried and rejected:
   - building `libsear.so` from the archive with `-Wl,-b,ncal` (deferred
     resolution) — the DLL then fails to load at runtime (process is killed
     during DLL activation);
-  - linking with openssl/zoslib in different orders — irrelevant;
-  - binder options (`case=`, `autocall`, `defer`, …) — not valid/not helping.
+  - `DYNAM=NO`, `CASE=` binder options — do not help;
+  - linking with openssl/zoslib in different orders — irrelevant.
 
 **Consequence for the integration design:** any component that must call
 RACF callable services directly on this toolchain has to be compiled with
