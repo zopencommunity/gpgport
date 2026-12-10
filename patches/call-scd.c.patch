@@ -1,0 +1,21 @@
+diff --git a/agent/call-scd.c b/agent/call-scd.c
+--- a/agent/call-scd.c
++++ b/agent/call-scd.c
+@@ -587,7 +587,7 @@ finish_askpin_thread (ctrl_t ctrl, const char *info)
+ {
+   int rc;
+ 
+-  if (!ctrl->inq_askpin_tid)
++  if (!ctrl->inq_askpin_tid.__)
+     return 0;
+ 
+   npth_mutex_lock (&ctrl->askpin_lock);
+@@ -600,7 +600,7 @@ finish_askpin_thread (ctrl_t ctrl, const char *info)
+   rc = npth_join (ctrl->inq_askpin_tid, NULL);
+ 
+   ctrl->askpin_arg = NULL;
+-  ctrl->inq_askpin_tid = 0;
++  ctrl->inq_askpin_tid.__ = 0;
+   npth_mutex_destroy (&ctrl->askpin_lock);
+   npth_cond_destroy (&ctrl->askpin_cond);
+   return gpg_error_from_errno (rc);
