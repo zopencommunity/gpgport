@@ -1,0 +1,821 @@
+diff --git a/tools/gpg-keyring-sync b/tools/gpg-keyring-sync
+new file mode 100755
+index 0000000..057f8ef
+--- /dev/null
++++ b/tools/gpg-keyring-sync
+@@ -0,0 +1,99 @@
++#!/bin/sh
++# gpg-keyring-sync - RACF keyring to GnuPG certificate synchronization.
++#
++# Part of the zopen gpgport RACF integration.
++#
++# Reads the certificates connected to a RACF keyring using the
++# racf-ring-dump helper (which calls the IRRSDL64 / R_Datalib callable
++# service directly, using the same request structure as SEAR), writes
++# each certificate as DER and imports it into gpgsm's key box so that
++# gpg/gpgsm can use the RACF keyring as a trust and certificate source.
++#
++# Usage:
++#   gpg-keyring-sync --owner USERID --ring RINGNAME [gpgsm options]
++#
++# Environment:
++#   GNUPGHOME            passed through to gpgsm
++#   RACF_RING_DUMP       path of the racf-ring-dump binary
++#                       (default: same directory as this script)
++#
++# SPDX-License-Identifier: GPL-3.0-or-later
++
++set -u
++
++usage() {
++  echo "Usage: gpg-keyring-sync --owner USERID --ring RINGNAME [--dry-run] [--keep]" >&2
++  exit 2
++}
++
++owner=""
++ring=""
++dryrun=0
++keep=0
++
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --owner) [ $# -ge 2 ] || usage; owner="$2"; shift 2 ;;
++    --ring)  [ $# -ge 2 ] || usage; ring="$2"; shift 2 ;;
++    --dry-run) dryrun=1; shift ;;
++    --keep) keep=1; shift ;;
++    -h|--help) usage ;;
++    *) usage ;;
++  esac
++done
++
++[ -n "$owner" ] && [ -n "$ring" ] || usage
++
++# locate the helper
++dump="${RACF_RING_DUMP:-$(dirname "$0")/racf-ring-dump}"
++if [ ! -x "$dump" ]; then
++  for d in $(echo "$PATH" | tr ':' ' '); do
++    if [ -x "$d/racf-ring-dump" ]; then dump="$d/racf-ring-dump"; break; fi
++  done
++fi
++if [ ! -x "$dump" ]; then
++  echo "gpg-keyring-sync: racf-ring-dump helper not found" >&2
++  exit 1
++fi
++
++tmpdir=$(mktemp -d /tmp/gpg-keyring-sync.XXXXXX) || exit 1
++trap '[ $keep = 0 ] && rm -rf "$tmpdir"' EXIT
++
++echo "Extracting certificates from RACF keyring $owner/$ring ..."
++if ! "$dump" --owner "$owner" --ring "$ring" --outdir "$tmpdir"; then
++  echo "gpg-keyring-sync: keyring extraction failed (check RACF authority," >&2
++  echo "e.g. READ access to $owner.$ring.LST in the RDATALIB class, or" >&2
++  echo "the IRR.DIGTCERT.LISTRING FACILITY profile)" >&2
++  exit 1
++fi
++
++count=0
++imported=0
++failed=0
++for der in "$tmpdir"/*.der; do
++  [ -f "$der" ] || continue
++  count=$((count + 1))
++  if [ $dryrun = 1 ]; then
++    echo "would import: $der"
++  else
++    if gpgsm --import "$der"; then
++      imported=$((imported + 1))
++    else
++      failed=$((failed + 1))
++      echo "gpg-keyring-sync: warning: failed to import $der" >&2
++    fi
++  fi
++done
++
++if [ $count = 0 ]; then
++  echo "No certificates found on keyring $owner/$ring"
++  exit 0
++fi
++
++echo "Processed $count certificate(s), imported $imported into gpgsm."
++if [ $imported -gt 0 ]; then
++  echo "List with: gpgsm --list-keys"
++fi
++[ $dryrun -eq 1 ] && exit 0
++[ $failed -eq 0 ] || exit 1
++exit 0
+diff --git a/tools/racf-ring-dump.c b/tools/racf-ring-dump.c
+new file mode 100644
+index 0000000..44c21a8
+--- /dev/null
++++ b/tools/racf-ring-dump.c
+@@ -0,0 +1,710 @@
++/* racf-ring-dump.c
++ *
++ * gpgport RACF keyring integration helper.
++ *
++ * Extracts the certificates connected to a RACF keyring via the
++ * R_Datalib (IRRSDL64) callable service - the same service and the same
++ * request/response structure used by SEAR (Security API for RACF,
++ * https://github.com/Mainframe-Renewal-Project/sear).  The structure
++ * layouts below are taken from SEAR's sear/irrsdl00/irrsdl00.hpp so that
++ * this helper stays wire-compatible with SEAR/racshell.
++ *
++ * For every certificate found on the ring the tool prints a summary
++ * (label, owner, usage, status, key size, serial, validity) and, unless
++ * --no-der is given, writes the raw DER certificate to
++ * <outdir>/<n>-<label>.der so that gpgsm can import it.
++ *
++ * Build (z/OS, IBM XL C - xlclang generates the correct OS-linkage
++ * reference to IRRSDL64):
++ *   xlclang -Wc,lp64 -Wc,ascii -o racf-ring-dump racf-ring-dump.c
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma locale("/bin/catmsgs")
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <ctype.h>
++#include <stdint.h>
++#include <unistd.h>                 /* __a2e_l / __e2a_l */
++
++/* z/OS is big-endian: network order == host order (ntohl is a no-op) */
++#define ntohl(x) ((uint32_t)(x))
++
++/*************************************************************************/
++/* R_Datalib (IRRSDL00) keyring extract structures - from SEAR           */
++/*************************************************************************/
++
++#define RING_INFO_BUFFER_SIZE 4096
++#define CERT_BUFFER_SIZE     4096
++#define PKEY_BUFFER_SIZE     4096
++#define LABEL_BUFFER_SIZE    238
++#define SDN_BUFFER_SIZE      1024
++#define RECID_BUFFER_SIZE    246
++
++#pragma pack(push, 1)
++
++typedef struct {
++  uint32_t ring_count;
++  uint8_t  ring_info;
++} ring_result_t;
++
++typedef struct {
++  uint32_t        cddlx_ring_srch_type; /* 0 = just the specified ring */
++  uint32_t        cddlx_ring_res_len;
++  ring_result_t  *cddlx_ring_res_ptr;
++} cddlx_get_ring_t;
++
++typedef struct {
++  uint32_t cddlx_token;
++  uint32_t cddlx_predicates;
++  uint32_t cddlx_attr_id;
++  uint32_t cddlx_attr_len;
++  void    *cddlx_attr_ptr;
++} cddlx_handle_map_t;
++
++typedef struct {
++  cddlx_handle_map_t *cddlx_res_handle;
++  unsigned char       cddlx_cert_usage[4];
++  uint32_t            cddlx_cert_default;
++  uint32_t            cddlx_cert_len;
++  int32_t             irrpcomx_dummy_13;
++  unsigned char      *cddlx_cert_ptr;
++  uint32_t            cddlx_pk_len;
++  int32_t             irrpcomx_dummy_14;
++  unsigned char      *cddlx_pk_ptr;
++  uint32_t            cddlx_pk_type;
++  uint32_t            cddlx_pk_bitsize;
++  uint32_t            cddlx_label_len;
++  int32_t             irrpcomx_dummy_15;
++  unsigned char      *cddlx_label_ptr;
++  unsigned char       cddlx_racf_userid[9];
++  unsigned char       irrpcomx_dummy_16[3];
++  uint32_t            cddlx_sdn_len;
++  unsigned char      *cddlx_sdn_ptr;
++  uint32_t            cddlx_recid_len;
++  int32_t             irrpcomx_dummy_17;
++  unsigned char      *cddlx_recid_ptr;
++  unsigned char       cddlx_status[4];
++} cddlx_get_cert_t;
++
++typedef struct {
++  cddlx_get_cert_t result_buffer_get_cert;
++  uint32_t filler_01;
++  uint8_t  cert_buffer[CERT_BUFFER_SIZE];
++  uint8_t  pkey_buffer[PKEY_BUFFER_SIZE];
++  uint8_t  label_buffer[LABEL_BUFFER_SIZE];
++  uint8_t  filler_02[2];
++  uint8_t  cert_sdn_buffer[SDN_BUFFER_SIZE];
++  uint8_t  cert_recid_buffer[RECID_BUFFER_SIZE];
++  uint8_t  filler_03[2];
++} get_cert_buffer_t;
++
++typedef struct {
++  uint32_t            result_buffer_length;
++  uint32_t            ring_info_length;
++  uint32_t            cert_count;
++  uint32_t            filler_01;
++  cddlx_get_ring_t    result_buffer_get_ring;
++  union {
++    ring_result_t ring_result;
++    uint8_t       ring_result_buffer[RING_INFO_BUFFER_SIZE];
++  } union_ring_result;
++  cddlx_handle_map_t handle_map;
++  uint32_t            filler_02;
++  get_cert_buffer_t  *p_get_cert_buffer;
++} keyring_extract_parms_results_t;
++
++typedef struct {
++  char     RACF_work_area[1024];
++  uint32_t ALET_SAF_rc;
++  uint32_t SAF_rc;
++  uint32_t ALET_RACF_rc;
++  uint32_t RACF_rc;
++  uint32_t ALET_RACF_rsn;
++  uint32_t RACF_rsn;
++  uint8_t  function_code;
++  uint32_t attributes;
++  char     RACF_user_id[10];
++  char     ring_name[239];
++} keyring_args_t;
++
++typedef struct {
++  keyring_args_t args;
++  keyring_extract_parms_results_t *p_result_buffer;
++} keyring_extract_arg_area_t;
++
++#pragma pack(pop)
++
++/* Prototype + linkage for the R_Datalib 64-bit entry point */
++#pragma linkage(IRRSDL64, OS)
++extern void IRRSDL64(uint32_t *, char *,
++                     uint32_t, uint32_t *,
++                     uint32_t, uint32_t *,
++                     uint32_t, uint32_t *,
++                     uint8_t  *, uint32_t *,
++                     char *, char *,
++                     uint32_t *, void *);
++
++/* ------------------------------------------------------------------ */
++/* Helpers                                                             */
++/* ------------------------------------------------------------------ */
++
++static void
++call_irrsdl64 (keyring_args_t *args, uint32_t *parmlist_version,
++               void *parmlist)
++{
++  uint32_t num_parms = 14;
++  IRRSDL64 (&num_parms, &args->RACF_work_area[0],
++            args->ALET_SAF_rc,  &args->SAF_rc,
++            args->ALET_RACF_rc, &args->RACF_rc,
++            args->ALET_RACF_rsn,&args->RACF_rsn,
++            &args->function_code, &args->attributes,
++            &args->RACF_user_id[0], &args->ring_name[0],
++            parmlist_version, parmlist);
++}
++
++/* Copy a (possibly lower case) ASCII owner/ring name into the
++   length-prefixed EBCDIC field used by RACF.  */
++static void
++set_racf_field (char *field, size_t fieldsize, const char *value)
++{
++  size_t len = strlen (value);
++  if (len > fieldsize - 1)
++    len = fieldsize - 1;
++  memset (field, 0, fieldsize);
++  field[0] = (char) len;
++  memcpy (&field[1], value, len);
++  __a2e_l (&field[1], len);
++}
++
++static void
++hex_dump (FILE *fp, const unsigned char *p, size_t len)
++{
++  size_t i;
++  for (i = 0; i < len; i++)
++    fprintf (fp, "%02x", p[i]);
++}
++
++/* ------------------------------------------------------------------ */
++/* Minimal SHA-1 (FIPS 180-1) for certificate fingerprints.            */
++/* ------------------------------------------------------------------ */
++typedef struct {
++  uint32_t h[5];
++  uint64_t len;
++  unsigned char buf[64];
++  size_t buflen;
++} sha1_ctx_t;
++
++static uint32_t
++sha1_rol (uint32_t v, int b)
++{
++  return (v << b) | (v >> (32 - b));
++}
++
++static void
++sha1_init (sha1_ctx_t *c)
++{
++  c->h[0] = 0x67452301; c->h[1] = 0xEFCDAB89;
++  c->h[2] = 0x98BADCFE; c->h[3] = 0x10325476;
++  c->h[4] = 0xC3D2E1F0;
++  c->len = 0; c->buflen = 0;
++}
++
++static void
++sha1_block (sha1_ctx_t *c, const unsigned char *p)
++{
++  uint32_t w[80];
++  uint32_t a, b, cc, d, e, f, k, t;
++  int i;
++  for (i = 0; i < 16; i++)
++    w[i] = ((uint32_t) p[i*4] << 24) | ((uint32_t) p[i*4+1] << 16)
++           | ((uint32_t) p[i*4+2] << 8) | (uint32_t) p[i*4+3];
++  for (i = 16; i < 80; i++)
++    w[i] = sha1_rol (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
++  a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4];
++  for (i = 0; i < 80; i++)
++    {
++      if (i < 20)      { f = (b & cc) | ((~b) & d);           k = 0x5A827999; }
++      else if (i < 40) { f = b ^ cc ^ d;                       k = 0x6ED9EBA1; }
++      else if (i < 60) { f = (b & cc) | (b & d) | (cc & d);    k = 0x8F1BBCDC; }
++      else             { f = b ^ cc ^ d;                       k = 0xCA62C1D6; }
++      t = sha1_rol (a, 5) + f + e + k + w[i];
++      e = d; d = cc; cc = sha1_rol (b, 30); b = a; a = t;
++    }
++  c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e;
++}
++
++static void
++sha1_update (sha1_ctx_t *c, const unsigned char *p, size_t n)
++{
++  c->len += n;
++  while (n > 0)
++    {
++      size_t take = 64 - c->buflen;
++      if (take > n)
++        take = n;
++      memcpy (&c->buf[c->buflen], p, take);
++      c->buflen += take; p += take; n -= take;
++      if (c->buflen == 64)
++        {
++          sha1_block (c, c->buf);
++          c->buflen = 0;
++        }
++    }
++}
++
++static void
++sha1_final (sha1_ctx_t *c, unsigned char out[20])
++{
++  uint64_t bits = c->len * 8;
++  unsigned char pad = 0x80;
++  int i;
++  sha1_update (c, &pad, 1);
++  pad = 0;
++  while (c->buflen != 56)
++    sha1_update (c, &pad, 1);
++  for (i = 7; i >= 0; i--)
++    {
++      unsigned char b = (unsigned char) ((bits >> (i * 8)) & 0xff);
++      sha1_update (c, &b, 1);
++    }
++  for (i = 0; i < 5; i++)
++    {
++      out[i*4]   = (unsigned char) ((c->h[i] >> 24) & 0xff);
++      out[i*4+1] = (unsigned char) ((c->h[i] >> 16) & 0xff);
++      out[i*4+2] = (unsigned char) ((c->h[i] >> 8) & 0xff);
++      out[i*4+3] = (unsigned char) (c->h[i] & 0xff);
++    }
++}
++
++/* Print an EBCDIC length-prefixed string (1 byte length + chars).  */
++static void
++print_ebcdic_lp (FILE *fp, const unsigned char *p)
++{
++  int len = p[0];
++  char buf[256];
++  if (len > 255)
++    len = 255;
++  memcpy (buf, &p[1], len);
++  __e2a_l (buf, len);
++  fwrite (buf, 1, len, fp);
++}
++
++static void
++usage (const char *pgm)
++{
++  fprintf (stderr,
++           "Usage: %s --owner USERID --ring RINGNAME [options]\n"
++           "  --outdir DIR   directory for DER cert files (default: .)\n"
++           "  --no-der       do not write DER files, only list\n"
++           "  --json         emit machine readable summary lines\n"
++           "Extracts certificates from a RACF keyring via IRRSDL64 (R_Datalib).\n",
++           pgm);
++}
++
++/* ------------------------------------------------------------------ */
++/* main                                                                */
++/* ------------------------------------------------------------------ */
++
++int
++main (int argc, char **argv)
++{
++  const char *owner = NULL;
++  const char *ring  = NULL;
++  const char *outdir = ".";
++  int write_der = 1;
++  int json = 0;
++  int i;
++
++  for (i = 1; i < argc; i++)
++    {
++      if (!strcmp (argv[i], "--owner") && i + 1 < argc)
++        owner = argv[++i];
++      else if (!strcmp (argv[i], "--ring") && i + 1 < argc)
++        ring = argv[++i];
++      else if (!strcmp (argv[i], "--outdir") && i + 1 < argc)
++        outdir = argv[++i];
++      else if (!strcmp (argv[i], "--no-der"))
++        write_der = 0;
++      else if (!strcmp (argv[i], "--json"))
++        json = 1;
++      else
++        {
++          usage (argv[0]);
++          return 2;
++        }
++    }
++
++  if (!owner || !ring || !*owner || !*ring)
++    {
++      usage (argv[0]);
++      return 2;
++    }
++  if (strlen (owner) > 8)
++    {
++      fprintf (stderr, "error: owner userid must be 1-8 characters\n");
++      return 2;
++    }
++
++  /* ---- build the request ---------------------------------------- */
++  keyring_extract_arg_area_t arg_area;
++  keyring_extract_parms_results_t *res;
++  uint32_t parmlist_version = 0;
++
++  memset (&arg_area, 0, sizeof (arg_area));
++  arg_area.args.ALET_SAF_rc   = 0;
++  arg_area.args.ALET_RACF_rc  = 0;
++  arg_area.args.ALET_RACF_rsn = 0;
++
++  /* owner is uppercased, like SEAR does */
++  {
++    char up[16];
++    size_t j;
++    strncpy (up, owner, sizeof (up) - 1);
++    up[sizeof (up) - 1] = 0;
++    for (j = 0; up[j]; j++)
++      up[j] = toupper ((unsigned char) up[j]);
++    set_racf_field (arg_area.args.RACF_user_id,
++                    sizeof (arg_area.args.RACF_user_id), up);
++  }
++  set_racf_field (arg_area.args.ring_name,
++                  sizeof (arg_area.args.ring_name), ring);
++
++  res = calloc (1, sizeof (keyring_extract_parms_results_t));
++  if (!res)
++    {
++      fprintf (stderr, "error: out of memory\n");
++      return 1;
++    }
++  arg_area.p_result_buffer = res;
++  res->result_buffer_length = sizeof (keyring_extract_parms_results_t);
++
++  /* ---- call 1: GetRingInfo (function code 0x0D) ------------------ */
++  arg_area.args.function_code = 0x0D;
++  arg_area.args.attributes    = 0;
++
++  res->result_buffer_get_ring.cddlx_ring_srch_type = 0;
++  res->result_buffer_get_ring.cddlx_ring_res_len = RING_INFO_BUFFER_SIZE;
++  res->result_buffer_get_ring.cddlx_ring_res_ptr =
++    &res->union_ring_result.ring_result;
++
++  call_irrsdl64 (&arg_area.args, &parmlist_version,
++                 &res->result_buffer_get_ring);
++
++  if (arg_area.args.SAF_rc > 4 || arg_area.args.RACF_rc > 4)
++    {
++      fprintf (stderr,
++               "error: GetRingInfo failed: SAF rc=%u RACF rc=%u reason=%u\n",
++               arg_area.args.SAF_rc, arg_area.args.RACF_rc,
++               arg_area.args.RACF_rsn);
++      free (res);
++      return 1;
++    }
++
++  {
++    ring_result_t *rr = &res->union_ring_result.ring_result;
++    int ring_count = ntohl (rr->ring_count);
++    unsigned char *work = &rr->ring_info;
++    unsigned int cert_count_total = 0;
++    int r, c;
++    int cert_index = 0;
++    get_cert_buffer_t *gcb = NULL;
++
++    if (!json)
++      {
++        printf ("RACF keyring\n");
++        printf ("  Owner: %s\n", owner);
++        printf ("  Keyring: %s\n", ring);
++        printf ("  Rings returned: %d\n", ring_count);
++      }
++
++    if (ring_count == 0)
++      {
++        if (!json)
++          printf ("  Certificates: none (ring not found)\n");
++        free (res);
++        return 0;
++      }
++
++    /* walk ring info to count certs */
++    for (r = 0; r < ring_count; r++)
++      {
++        unsigned int cc;
++        work += 1 + *work;                 /* skip ring owner  */
++        work += 1 + *work;                 /* skip ring name   */
++        cc = ntohl (*(uint32_t *) work);   /* cert count       */
++        work += 4;
++        cert_count_total += cc;
++        for (c = 0; c < (int) cc; c++)
++          {
++            work += 1 + *work;             /* skip cert owner  */
++            work += 1 + *work;             /* skip cert label  */
++          }
++      }
++
++    if (!json)
++      printf ("  Certificates: %u\n", cert_count_total);
++
++    if (cert_count_total == 0)
++      {
++        free (res);
++        return 0;
++      }
++
++    /* ---- call 2..n: DataGetFirst per certificate (fc 1) ---------- */
++    gcb = calloc (cert_count_total, sizeof (get_cert_buffer_t));
++    if (!gcb)
++      {
++        fprintf (stderr, "error: out of memory\n");
++        free (res);
++        return 1;
++      }
++    res->p_get_cert_buffer = gcb;
++    res->cert_count = cert_count_total;
++
++    work = &rr->ring_info;
++    int exit_fail = 0;                       /* track per-cert failures */
++    for (r = 0; r < ring_count; r++)
++      {
++        unsigned int cc;
++        work += 1 + *work;
++        work += 1 + *work;
++        cc = ntohl (*(uint32_t *) work);
++        work += 4;
++        for (c = 0; c < (int) cc; c++)
++          {
++            unsigned char *p_owner = work;
++            work += 1 + *work;
++            unsigned char *p_label = work;
++            work += 1 + *work;
++
++            get_cert_buffer_t *g = &gcb[cert_index];
++            cddlx_get_cert_t *gc = &g->result_buffer_get_cert;
++            uint32_t pv = 1;
++
++            memset (g, 0, sizeof (*g));
++            arg_area.args.function_code = 1;         /* DataGetFirst */
++            arg_area.args.attributes    = 0xA0000000;
++
++            res->handle_map.cddlx_predicates = 1;
++            res->handle_map.cddlx_attr_id    = 1;    /* match on label */
++            res->handle_map.cddlx_attr_len   = p_label[0];
++            res->handle_map.cddlx_attr_ptr   = &p_label[1];
++
++            gc->cddlx_res_handle = &res->handle_map;
++            gc->cddlx_cert_len   = CERT_BUFFER_SIZE;
++            gc->cddlx_cert_ptr   = g->cert_buffer;
++            gc->cddlx_pk_len     = PKEY_BUFFER_SIZE;
++            gc->cddlx_pk_ptr     = g->pkey_buffer;
++            gc->cddlx_label_len  = LABEL_BUFFER_SIZE;
++            gc->cddlx_label_ptr  = g->label_buffer;
++            gc->cddlx_racf_userid[0] = 8;
++            gc->cddlx_sdn_len    = SDN_BUFFER_SIZE;
++            gc->cddlx_sdn_ptr    = g->cert_sdn_buffer;
++            gc->cddlx_recid_len  = RECID_BUFFER_SIZE;
++            gc->cddlx_recid_ptr  = g->cert_recid_buffer;
++
++            call_irrsdl64 (&arg_area.args, &pv, gc);
++
++            if (arg_area.args.SAF_rc > 4 || arg_area.args.RACF_rc > 4)
++              {
++                fprintf (stderr,
++                         "warning: cert %d extract failed "
++                         "(SAF rc=%u RACF rc=%u reason=%u), skipping\n",
++                         cert_index, arg_area.args.SAF_rc,
++                         arg_area.args.RACF_rc, arg_area.args.RACF_rsn);
++                exit_fail = 1;
++                cert_index++;
++                continue;
++              }
++
++            /* Match the expected owner.  DataGetFirst matches on
++               label only, and the returned owner field is blank-padded
++               to 8 EBCDIC characters, so:
++                 - trim trailing blanks from the returned owner before
++                   comparing with the (unpadded) GetRingInfo owner;
++                 - if several owners share a label, keep iterating with
++                   DataGetNext (function code 2, reusing the query
++                   token in the handle map) until the expected owner's
++                   certificate is returned.                              */
++            {
++              int matched = 0;
++              unsigned int attempt;
++              /* A label can be shared by at most all certificates on the
++                 ring, so bound the search by the ring's certificate
++                 count rather than a fixed limit.                            */
++              for (attempt = 0; attempt < cert_count_total; attempt++)
++                {
++                  int own_len = p_owner[0];
++                  int ret_len = gc->cddlx_racf_userid[0];
++                  if (ret_len > 8)
++                    ret_len = 8;
++                  while (ret_len > 0
++                         && (gc->cddlx_racf_userid[ret_len] == 0x40
++                             || gc->cddlx_racf_userid[ret_len] == 0x00))
++                    ret_len--;
++                  if (own_len == ret_len
++                      && memcmp (&p_owner[1], &gc->cddlx_racf_userid[1],
++                                 own_len) == 0)
++                    {
++                      matched = 1;
++                      break;
++                    }
++                  /* Not the owner we want: fetch the next certificate
++                     matching the same label.                          */
++                  arg_area.args.function_code = 2;      /* DataGetNext */
++                  gc->cddlx_cert_len  = CERT_BUFFER_SIZE;
++                  gc->cddlx_pk_len    = PKEY_BUFFER_SIZE;
++                  gc->cddlx_label_len = LABEL_BUFFER_SIZE;
++                  gc->cddlx_sdn_len   = SDN_BUFFER_SIZE;
++                  gc->cddlx_recid_len = RECID_BUFFER_SIZE;
++                  call_irrsdl64 (&arg_area.args, &pv, gc);
++                  if (arg_area.args.SAF_rc > 4
++                      || arg_area.args.RACF_rc > 4
++                      || gc->cddlx_cert_len == 0)
++                    break;    /* no more matching certificates */
++                }
++              if (!matched)
++                {
++                  fprintf (stderr,
++                           "warning: cert %d: no certificate matching "
++                           "the expected owner was returned (label "
++                           "collision?) - skipping\n",
++                           cert_index);
++                  exit_fail = 1;
++                  cert_index++;
++                  continue;
++                }
++            }
++
++            /* ---- report ---------------------------------------- */
++            {
++              char labelbuf[256];
++              /* The label is returned as raw bytes in the label buffer
++                 with its length in cddlx_label_len (it is NOT length
++                 prefixed in the output buffer).                       */
++              int labellen = (int) gc->cddlx_label_len;
++              if (labellen < 0)
++                labellen = 0;
++              if (labellen > 238)
++                labellen = 238;
++              memcpy (labelbuf, g->label_buffer, labellen);
++              __e2a_l (labelbuf, labellen);
++              labelbuf[labellen] = 0;
++
++              if (json)
++                printf ("CERT|%.*s|%u|%u|%u|%u|%u|%u\n",
++                        labellen, labelbuf,
++                        ntohl (*(uint32_t *) &gc->cddlx_cert_usage[0]),
++                        gc->cddlx_cert_default,
++                        ntohl (*(uint32_t *) &gc->cddlx_status[0]),
++                        gc->cddlx_cert_len,
++                        gc->cddlx_pk_len,
++                        gc->cddlx_pk_bitsize);
++              else
++                {
++                  printf ("  Certificate %d:\n", cert_index + 1);
++                  printf ("    Label: %.*s\n", labellen, labelbuf);
++                  printf ("    Owner: ");
++                  print_ebcdic_lp (stdout, p_owner);
++                  printf ("\n");
++                  printf ("    Usage: %s\n",
++                          ntohl (*(uint32_t *) &gc->cddlx_cert_usage[0]) == 8
++                          ? "personal"
++                          : (ntohl (*(uint32_t *)
++                                    &gc->cddlx_cert_usage[0]) == 2
++                             ? "certauth" : "site"));
++                  if (gc->cddlx_cert_default)
++                    printf ("    Default: yes\n");
++                  printf ("    Status: %08x\n",
++                          ntohl (*(uint32_t *) &gc->cddlx_status[0]));
++                  printf ("    Certificate length: %u bytes (DER)\n",
++                          gc->cddlx_cert_len);
++                  if (gc->cddlx_pk_len > 0)
++                    printf ("    Private key: yes (%u bits)\n",
++                            gc->cddlx_pk_bitsize);
++                  if (gc->cddlx_cert_len > 0)
++                    {
++                      unsigned char fp[20];
++                      sha1_ctx_t sc;
++                      sha1_init (&sc);
++                      sha1_update (&sc, g->cert_buffer, gc->cddlx_cert_len);
++                      sha1_final (&sc, fp);
++                      printf ("    Fingerprint(SHA1 of DER): ");
++                      hex_dump (stdout, fp, 20);
++                      printf ("\n");
++                    }
++                }
++
++              /* ---- write DER ------------------------------------ */
++              if (write_der && gc->cddlx_cert_len > 0
++                  && gc->cddlx_cert_len <= CERT_BUFFER_SIZE)
++                {
++                  char path[1024];
++                  FILE *f;
++                  int j;
++                  /* sanitize label for the filename */
++                  char fname[256];
++                  int fn = 0;
++                  for (j = 0; j < labellen && fn < 200; j++)
++                    fname[fn++] = (isalnum ((unsigned char) labelbuf[j])
++                                   || labelbuf[j] == '-' || labelbuf[j] == '_'
++                                   || labelbuf[j] == '.')
++                      ? labelbuf[j] : '_';
++                  fname[fn] = 0;
++                  if (!fn)
++                    snprintf (fname, sizeof (fname), "cert");
++                  snprintf (path, sizeof (path), "%s/%d-%s.der",
++                            outdir, cert_index, fname);
++                  f = fopen (path, "wb");
++                  if (!f)
++                    {
++                      fprintf (stderr, "warning: cannot write %s\n", path);
++                      exit_fail = 1;
++                    }
++                  else
++                    {
++                      /* cert data returned by RACF is EBCDIC-tagged
++                         buffer but the DER bytes are binary; write as
++                         returned */
++                      if (fwrite (g->cert_buffer, 1, gc->cddlx_cert_len, f)
++                          != gc->cddlx_cert_len)
++                        {
++                          fprintf (stderr, "warning: short write to %s\n", path);
++                          exit_fail = 1;
++                        }
++                      else if (!json)
++                        printf ("    DER written: %s\n", path);
++                      if (fclose (f) != 0)
++                        {
++                          fprintf (stderr, "warning: close failed for %s\n",
++                                   path);
++                          exit_fail = 1;
++                        }
++                    }
++                }
++              else if (write_der && gc->cddlx_cert_len == 0)
++                {
++                  fprintf (stderr,
++                           "warning: cert %d: no DER data returned\n",
++                           cert_index);
++                  exit_fail = 1;
++                }
++            }
++            cert_index++;
++          }
++      }
++    free (gcb);
++    if (exit_fail)
++      {
++        free (res);
++        return 1;
++      }
++  }
++
++  free (res);
++  return 0;
++}
