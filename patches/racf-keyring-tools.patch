@@ -105,10 +105,10 @@ index 0000000..057f8ef
 +exit 0
 diff --git a/tools/racf-ring-dump.c b/tools/racf-ring-dump.c
 new file mode 100644
-index 0000000..521c6cc
+index 0000000..1c5e6e6
 --- /dev/null
 +++ b/tools/racf-ring-dump.c
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,707 @@
 +/* racf-ring-dump.c
 + *
 + * gpgport RACF keyring integration helper.
@@ -632,24 +632,55 @@ index 0000000..521c6cc
 +                continue;
 +              }
 +
-+            /* Verify that the returned certificate is owned by the
-+               expected owner: DataGetFirst matches on label only, so
-+               if two owners share a label the wrong certificate could
-+               be returned.  cddlx_racf_userid is EBCDIC
-+               (1 byte length + userid).                                   */
++            /* Match the expected owner.  DataGetFirst matches on
++               label only, and the returned owner field is blank-padded
++               to 8 EBCDIC characters, so:
++                 - trim trailing blanks from the returned owner before
++                   comparing with the (unpadded) GetRingInfo owner;
++                 - if several owners share a label, keep iterating with
++                   DataGetNext (function code 2, reusing the query
++                   token in the handle map) until the expected owner's
++                   certificate is returned.                              */
 +            {
-+              int own_len = p_owner[0];
-+              int ret_len = gc->cddlx_racf_userid[0];
-+              if (ret_len > 8)
-+                ret_len = 8;
-+              if (own_len != ret_len
-+                  || memcmp (&p_owner[1], &gc->cddlx_racf_userid[1],
-+                             own_len) != 0)
++              int matched = 0;
++              int attempt;
++              for (attempt = 0; attempt < 64; attempt++)
++                {
++                  int own_len = p_owner[0];
++                  int ret_len = gc->cddlx_racf_userid[0];
++                  if (ret_len > 8)
++                    ret_len = 8;
++                  while (ret_len > 0
++                         && (gc->cddlx_racf_userid[ret_len] == 0x40
++                             || gc->cddlx_racf_userid[ret_len] == 0x00))
++                    ret_len--;
++                  if (own_len == ret_len
++                      && memcmp (&p_owner[1], &gc->cddlx_racf_userid[1],
++                                 own_len) == 0)
++                    {
++                      matched = 1;
++                      break;
++                    }
++                  /* Not the owner we want: fetch the next certificate
++                     matching the same label.                          */
++                  arg_area.args.function_code = 2;      /* DataGetNext */
++                  gc->cddlx_cert_len  = CERT_BUFFER_SIZE;
++                  gc->cddlx_pk_len    = PKEY_BUFFER_SIZE;
++                  gc->cddlx_label_len = LABEL_BUFFER_SIZE;
++                  gc->cddlx_sdn_len   = SDN_BUFFER_SIZE;
++                  gc->cddlx_recid_len = RECID_BUFFER_SIZE;
++                  call_irrsdl64 (&arg_area.args, &pv, gc);
++                  if (arg_area.args.SAF_rc > 4
++                      || arg_area.args.RACF_rc > 4
++                      || gc->cddlx_cert_len == 0)
++                    break;    /* no more matching certificates */
++                }
++              if (!matched)
 +                {
 +                  fprintf (stderr,
-+                           "warning: cert %d: DataGetFirst returned a "
-+                           "certificate for a different owner than "
-+                           "expected (label collision?) - skipping\n",
++                           "warning: cert %d: no certificate matching "
++                           "the expected owner was returned (label "
++                           "collision?) - skipping\n",
 +                           cert_index);
 +                  exit_fail = 1;
 +                  cert_index++;
