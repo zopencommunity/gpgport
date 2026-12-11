@@ -84,7 +84,8 @@ gpgsm --verify msg.sig     # validation chains resolve through ring CAs
 ```
 
 Required RACF authority (same as racshell `listkeyring` / SEAR keyring
-extract): READ access to the `DIGTRING` profile `<owner>.<ring>` (or RACF
+extract): READ access to the `RDATALIB` profile `<owner>.<ring>.LST`, or
+the `IRR.DIGTCERT.LISTRING` profile in the `FACILITY` class (or RACF
 SPECIAL), plus the R_Datalib (`IRRSDL64`) pre-requisites documented in the
 SEAR authorizations guide.
 
@@ -151,8 +152,9 @@ linked into `gpg-agent`/`gpgsm` directly — see §7.
 
 The call path into `IRRSDL64` is therefore fully functional; the remaining
 gating factor in this sandbox is purely RACF authority for the test userid
-(no SPECIAL, no DIGTRING READ). On a system where `racshell listkeyring`
-works, `gpg-keyring-sync` will import the ring certificates into gpgsm.
+(no SPECIAL, no `RDATALIB`/`IRR.DIGTCERT.LISTRING` READ access). On a system
+where `racshell listkeyring` works, `gpg-keyring-sync` will import the ring
+certificates into gpgsm.
 
 ## 6. Files changed / added
 

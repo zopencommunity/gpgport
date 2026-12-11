@@ -155,7 +155,8 @@ zopen_install_caveats()
 The RACF keyring integration tools are installed:
   racf-ring-dump    - extract certificates from a RACF keyring via IRRSDL64
   gpg-keyring-sync  - import RACF keyring certificates into gpgsm
-Requires READ authority on the DIGTRING profile <owner>.<ringname>
-(or RACF SPECIAL). See RACF-INTEGRATION.md in the gpgport repo.
+Requires READ authority on the RDATALIB profile <owner>.<ringname>.LST
+or IRR.DIGTCERT.LISTRING (FACILITY), or RACF SPECIAL.
+See RACF-INTEGRATION.md in the gpgport repo.
 ZZ
 }
