@@ -64,12 +64,51 @@ zopen_install()
   #                       gpgsm's keybox.
   # Enabled by default; set GPG_RACF_INTEGRATION=0 to disable.
   # -----------------------------------------------------------------
-  if [ "${GPG_RACF_INTEGRATION:-1}" = 1 ] && command -v xlclang >/dev/null 2>&1; then
-    srcdir="$(ls -d ${PWD}/gnupg-* 2>/dev/null | tail -1)"
-    if [ -f "${srcdir}/tools/racf-ring-dump.c" ]; then
-      printHeader "Building RACF keyring integration tools"
+  if [ "${GPG_RACF_INTEGRATION:-1}" = 1 ]; then
+    # locate the tools source: zopen_install runs with PWD in the
+    # extracted source directory (gnupg-*), so check there first
+    srcdir=""
+    for d in "${PWD}" "${PWD}/.." "${OLDPWD:-}"; do
+      if [ -f "${d}/tools/racf-ring-dump.c" ]; then srcdir="${d}"; break; fi
+      if ls "${d}"/gnupg-*/tools/racf-ring-dump.c >/dev/null 2>&1; then
+        srcdir=$(ls -d "${d}"/gnupg-* | tail -1); break
+      fi
+    done
+    racf_cc="${RACF_CC:-}"
+    # Sanity-check candidate compilers before use: on some systems the
+    # first xlclang on PATH (e.g. /bin/xlclang) is a broken wrapper whose
+    # driver dies with signal 9 - verify with a trivial compile+run.
+    racf_cc_ok()
+    {
+      _t="${TMPDIR:-/tmp}/gpg_racf_cc_test.$$.c"
+      _o="${TMPDIR:-/tmp}/gpg_racf_cc_test.$$"
+      echo 'int main(void){return 0;}' > "${_t}"
+      "${1}" -Wc,lp64 "${_t}" -o "${_o}" >/dev/null 2>&1 && "${_o}" >/dev/null 2>&1
+      _rc=$?
+      rm -f "${_t}" "${_o}"
+      return ${_rc}
+    }
+    if [ -n "${racf_cc}" ]; then
+      racf_cc_ok "${racf_cc}" || racf_cc=""
+    fi
+    if [ -z "${racf_cc}" ]; then
+      _ifs="${IFS}"; IFS=:
+      for _d in ${PATH}; do
+        IFS="${_ifs}"
+        for _n in ibm-clang64 xlclang; do
+          _p="${_d%/}/${_n}"
+          [ -x "${_p}" ] || continue
+          if racf_cc_ok "${_p}"; then racf_cc="${_p}"; break 2; fi
+        done
+        IFS=:
+      done
+      IFS="${_ifs}"
+    fi
+    if [ -n "${srcdir}" ] && [ -n "${racf_cc}" ]; then
+      printHeader "Building RACF keyring integration tools (${racf_cc})"
+      env > /tmp/gpg_racf_hook_env.txt 2>/dev/null || true
       mkdir -p "${ZOPEN_INSTALL_DIR}/bin"
-      xlclang -Wc,lp64 -Wc,ASCII "${srcdir}/tools/racf-ring-dump.c" \
+      "${racf_cc}" -Wc,lp64 -Wc,ASCII "${srcdir}/tools/racf-ring-dump.c" \
               -o "${ZOPEN_INSTALL_DIR}/bin/racf-ring-dump" || \
         printError "failed to build racf-ring-dump (skipping RACF integration)"
       if [ -x "${ZOPEN_INSTALL_DIR}/bin/racf-ring-dump" ]; then
@@ -77,7 +116,10 @@ zopen_install()
             "${srcdir}/tools/gpg-keyring-sync" \
             > "${ZOPEN_INSTALL_DIR}/bin/gpg-keyring-sync"
         chmod 755 "${ZOPEN_INSTALL_DIR}/bin/gpg-keyring-sync"
+        echo "Installed racf-ring-dump and gpg-keyring-sync into ${ZOPEN_INSTALL_DIR}/bin"
       fi
+    else
+      echo "RACF keyring integration skipped (tools source or compiler not found)"
     fi
   fi
   
