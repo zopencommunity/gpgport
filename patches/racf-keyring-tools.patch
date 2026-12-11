@@ -105,10 +105,10 @@ index 0000000..057f8ef
 +exit 0
 diff --git a/tools/racf-ring-dump.c b/tools/racf-ring-dump.c
 new file mode 100644
-index 0000000..1c5e6e6
+index 0000000..44c21a8
 --- /dev/null
 +++ b/tools/racf-ring-dump.c
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,710 @@
 +/* racf-ring-dump.c
 + *
 + * gpgport RACF keyring integration helper.
@@ -643,8 +643,11 @@ index 0000000..1c5e6e6
 +                   certificate is returned.                              */
 +            {
 +              int matched = 0;
-+              int attempt;
-+              for (attempt = 0; attempt < 64; attempt++)
++              unsigned int attempt;
++              /* A label can be shared by at most all certificates on the
++                 ring, so bound the search by the ring's certificate
++                 count rather than a fixed limit.                            */
++              for (attempt = 0; attempt < cert_count_total; attempt++)
 +                {
 +                  int own_len = p_owner[0];
 +                  int ret_len = gc->cddlx_racf_userid[0];

@@ -80,12 +80,13 @@ zopen_install()
     # driver dies with signal 9 - verify with a trivial compile+run.
     racf_cc_ok()
     {
-      _t="${TMPDIR:-/tmp}/gpg_racf_cc_test.$$.c"
-      _o="${TMPDIR:-/tmp}/gpg_racf_cc_test.$$"
+      _probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/gpg_racf_cc_test.XXXXXX") || return 1
+      _t="${_probe_dir}/test.c"
+      _o="${_probe_dir}/test"
       echo 'int main(void){return 0;}' > "${_t}"
       "${1}" -Wc,lp64 "${_t}" -o "${_o}" >/dev/null 2>&1 && "${_o}" >/dev/null 2>&1
       _rc=$?
-      rm -f "${_t}" "${_o}"
+      rm -rf "${_probe_dir}"
       return ${_rc}
     }
     if [ -n "${racf_cc}" ]; then
@@ -106,7 +107,6 @@ zopen_install()
     fi
     if [ -n "${srcdir}" ] && [ -n "${racf_cc}" ]; then
       printHeader "Building RACF keyring integration tools (${racf_cc})"
-      env > /tmp/gpg_racf_hook_env.txt 2>/dev/null || true
       mkdir -p "${ZOPEN_INSTALL_DIR}/bin"
       "${racf_cc}" -Wc,lp64 -Wc,ASCII "${srcdir}/tools/racf-ring-dump.c" \
               -o "${ZOPEN_INSTALL_DIR}/bin/racf-ring-dump" || \
