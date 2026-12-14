@@ -105,10 +105,10 @@ index 0000000..057f8ef
 +exit 0
 diff --git a/tools/racf-ring-dump.c b/tools/racf-ring-dump.c
 new file mode 100644
-index 0000000..44c21a8
+index 0000000..8a244b9
 --- /dev/null
 +++ b/tools/racf-ring-dump.c
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,715 @@
 +/* racf-ring-dump.c
 + *
 + * gpgport RACF keyring integration helper.
@@ -457,6 +457,11 @@ index 0000000..44c21a8
 +  if (strlen (owner) > 8)
 +    {
 +      fprintf (stderr, "error: owner userid must be 1-8 characters\n");
++      return 2;
++    }
++  if (strlen (ring) > 238)
++    {
++      fprintf (stderr, "error: ring name must be 1-238 characters\n");
 +      return 2;
 +    }
 +
